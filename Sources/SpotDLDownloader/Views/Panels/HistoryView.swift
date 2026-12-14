@@ -106,6 +106,7 @@ private struct HistoryRow: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Reveal download folder")
             .help("Reveal output folder in Finder")
+            .disabled(!FileManager.default.fileExists(atPath: entry.outputFolder))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 12)

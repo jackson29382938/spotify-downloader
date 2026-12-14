@@ -13,7 +13,8 @@ spec.loader.exec_module(release)
 SHA = "a" * 40
 
 
-def build_api(monkeypatch, *, conclusion="success", tag_sha=SHA, jobs=None):
+def build_api(monkeypatch, *, conclusion="success", tag_sha=SHA, jobs=None,
+              branch="main", event="push", head_repository="owner/repo"):
     def api(endpoint):
         if "/git/ref/" in endpoint:
             return {"object": {"type": "commit", "sha": tag_sha}}
@@ -23,6 +24,7 @@ def build_api(monkeypatch, *, conclusion="success", tag_sha=SHA, jobs=None):
         if endpoint.endswith("/artifacts?per_page=100"):
             return {"artifacts": [{"name": name, "expired": False} for name in release.REQUIRED_ARTIFACTS]}
         return {"repository": {"full_name": "owner/repo"}, "path": ".github/workflows/desktop.yml",
+                "head_repository": {"full_name": head_repository}, "head_branch": branch, "event": event,
                 "status": "completed", "conclusion": conclusion, "head_sha": SHA}
     monkeypatch.setattr(release, "api", api)
     monkeypatch.setattr(release, "contents", lambda *args: "1.1.0\n")
@@ -31,6 +33,17 @@ def build_api(monkeypatch, *, conclusion="success", tag_sha=SHA, jobs=None):
 def test_release_refuses_failed_native_build(monkeypatch):
     build_api(monkeypatch, conclusion="failure")
     with pytest.raises(ValueError, match="completed successfully"):
+        release.verify_build("owner/repo", "v1.1.0", 123)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"branch": "test"},
+    {"event": "pull_request"},
+    {"head_repository": "fork/repo"},
+])
+def test_release_requires_a_trusted_build(monkeypatch, overrides):
+    build_api(monkeypatch, **overrides)
+    with pytest.raises(ValueError, match="main branch"):
         release.verify_build("owner/repo", "v1.1.0", 123)
 
 
@@ -53,15 +66,15 @@ def test_release_accepts_exact_successful_native_build(monkeypatch):
 
 def archives(folder, embedded_version="1.1.0"):
     for platform in ("Linux-x86_64", "Windows-AMD64", "macOS-arm64"):
-        name = ("Spotify-Downloader-" if platform.startswith("macOS") else "SpotifyDownloader-") + "1.1.0-" + platform + ".zip"
+        name = ("Apple-Music-Manager-" if platform.startswith("macOS") else "AppleMusicManager-") + "1.1.0-" + platform + ".zip"
         with zipfile.ZipFile(folder / name, "w") as zipped:
             if platform.startswith("macOS"):
-                zipped.writestr("Spotify Downloader.app/Contents/Info.plist", plistlib.dumps({"CFBundleShortVersionString": embedded_version}))
-                names = ["Spotify Downloader.app/Contents/MacOS/SpotDLDownloader", "Spotify Downloader.app/Contents/Resources/downloader/spotify_dl"]
+                zipped.writestr("Apple Music Manager.app/Contents/Info.plist", plistlib.dumps({"CFBundleShortVersionString": embedded_version}))
+                names = ["Apple Music Manager.app/Contents/MacOS/SpotDLDownloader", "Apple Music Manager.app/Contents/Resources/downloader/spotify_dl"]
             else:
-                zipped.writestr("SpotifyDownloader/build-info.json", json.dumps({"version": embedded_version}))
+                zipped.writestr("AppleMusicManager/build-info.json", json.dumps({"version": embedded_version}))
                 ext = ".exe" if platform.startswith("Windows") else ""
-                names = ["SpotifyDownloader/SpotifyDownloader" + ext, "SpotifyDownloader/helper/spotify-helper" + ext]
+                names = ["AppleMusicManager/AppleMusicManager" + ext, "AppleMusicManager/helper/spotify-helper" + ext]
             for executable in names:
                 info = zipfile.ZipInfo(executable)
                 info.external_attr = 0o100755 << 16

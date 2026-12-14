@@ -37,6 +37,7 @@ class DownloadOptions:
     overwrite: str = "skip"
     lyrics: bool = True
     cookies: str = ""
+    normalize_volume: bool = False
 
     def arguments(self, urls: list[str], preview: bool = False) -> list[str]:
         parse_urls("\n".join(urls), self.media)
@@ -61,6 +62,8 @@ class DownloadOptions:
                      "--threads", str(self.threads), "--retries", str(self.retries), "--overwrite", self.overwrite]
             if not self.lyrics:
                 args.append("--no-lyrics")
+            if self.media == "audio" and self.normalize_volume:
+                args.append("--normalize-volume")
             if self.cookies:
                 args += ["--cookies-browser", self.cookies]
         return args + ["--"] + urls

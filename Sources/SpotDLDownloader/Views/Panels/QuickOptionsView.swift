@@ -8,6 +8,7 @@ struct QuickOptionsView: View {
     @AppStorage("bitrate") private var bitrate = Bitrate.kbps192.rawValue
     @AppStorage("overwrite") private var overwrite = ExistingFileBehavior.skip.rawValue
     @AppStorage("searchLyrics") private var searchLyrics = true
+    @AppStorage("normalizeVolume") private var normalizeVolume = false
     @AppStorage("cookiesBrowser") private var cookiesBrowser = CookiesBrowser.none.rawValue
 
     private var selectedMediaKind: MediaKind {
@@ -81,7 +82,10 @@ struct QuickOptionsView: View {
                             .fixedSize()
                             .help("Embed clean lyrics and MP3 timing. Settings > Lyrics controls whether to also save an .lrc file.")
 
-                        AppleMusicPlaylistField()
+                        Toggle("Standardize volume", isOn: $normalizeVolume)
+                            .toggleStyle(.checkbox)
+                            .fixedSize()
+                            .help("Adjust new audio to a shared perceived loudness. Existing files you skip are left as they are.")
 
                         MatchFlexibilityControl()
                     }

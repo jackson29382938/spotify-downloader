@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from PySide6.QtCore import QObject, QSettings, Signal
+from PySide6.QtCore import QObject, QSettings, Qt, Signal
 
 from desktop.commands import DownloadOptions, parse_urls
 from desktop.process import HelperProcess
@@ -81,6 +81,17 @@ def test_preview_partial_errors_are_not_reported_as_success(window):
     assert "Network denied" in window.activity.toPlainText()
 
 
+def test_keyboard_can_leave_the_links_editor(window, qtbot):
+    window.show()
+    window.activateWindow()
+    window.urls.setFocus()
+    qtbot.waitUntil(window.urls.hasFocus)
+    qtbot.keyClick(window.urls, Qt.Key.Key_Tab)
+    assert window.output.hasFocus()
+    assert window.urls.toPlainText() == URL
+    assert window.progress.accessibleName() == "Track progress"
+
+
 def test_pause_resume_uses_original_options_and_skips_completed(window):
     window._download(False)
     assert not window.download_button.isEnabled()
@@ -124,6 +135,20 @@ def test_health_checks_inspect_individual_results(window):
     window.runner.finish()
     assert "errors" in window.status.text()
     assert window.checks.item(1, 1).text() == "Failed"
+
+
+def test_copied_diagnostics_exclude_paths_urls_and_activity(window, qapp):
+    window._health(False)
+    window.runner.record.emit({"checks": [
+        {"name": "output folder", "ok": True, "detail": "/Users/private/library"},
+    ]})
+    window.runner.finish()
+    window._log("https://example.invalid/?token=secret")
+    window._copy_diagnostics()
+    summary = qapp.clipboard().text()
+    assert "Passed: output folder" in summary
+    assert "private" not in summary
+    assert "secret" not in summary
 
 
 def test_unrecognized_json_does_not_count_as_result(window):

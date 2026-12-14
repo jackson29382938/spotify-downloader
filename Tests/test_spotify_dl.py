@@ -137,6 +137,21 @@ class YoutubeMatchingTests(unittest.TestCase):
 
         self.assertIsNone(chosen)
 
+    def test_matching_refuses_wrong_versions_unless_fallback_is_enabled(self):
+        track = dl.Track(name="Song", artists="Artist", duration_ms=180_000)
+        candidate = {"id": "live", "title": "Artist - Song (Live)", "duration": 180}
+        self.assertEqual(dl.choose_youtube_candidate([candidate], track),
+                         (None, "title and artist matched a different version"))
+        chosen, reason = dl.choose_youtube_candidate([candidate], track, allow_closest=True)
+        self.assertEqual(chosen, candidate)
+        self.assertIn("different version", reason)
+
+    def test_matching_is_stable_when_unicode_title_candidates_tie(self):
+        track = dl.Track(name="夜に駆ける", artists="YOASOBI", duration_ms=260_000)
+        first = {"id": "first", "title": "夜に駆ける", "channel": "YOASOBI", "duration": 259}
+        second = {"id": "second", "title": "夜に駆ける", "channel": "YOASOBI", "duration": 261}
+        self.assertEqual(dl.choose_youtube_candidate([first, second], track)[0], first)
+
     def test_rejects_title_match_with_wrong_artist_by_default(self):
         track = dl.Track(name="Mi Gente", artists="DJ Goja", duration_ms=115_000)
         candidates = [
@@ -701,15 +716,22 @@ class FFmpegInstallTests(unittest.TestCase):
 
 class SidecarAndRenameTests(unittest.TestCase):
     def test_tagging_failure_is_returned_to_the_download_flow(self):
-        with (
-            patch.object(dl, "HAS_MUTAGEN", True),
-            patch.object(dl, "cover_bytes", return_value=None),
-            patch.object(dl, "write_mp3_tags", side_effect=ValueError("bad tags")),
-            contextlib.redirect_stdout(io.StringIO()),
-        ):
-            warning = dl.tag(Path("Song.mp3"), dl.Track(name="Song", artists="Artist"), None)
+        def fail_after_writing(path, *_):
+            path.write_bytes(b"partial tags")
+            raise ValueError("bad tags")
 
-        self.assertIn("bad tags", warning)
+        with tempfile.TemporaryDirectory() as tmp:
+            song = Path(tmp) / "Song.mp3"
+            song.write_bytes(b"original audio")
+            with (
+                patch.object(dl, "HAS_MUTAGEN", True),
+                patch.object(dl, "cover_bytes", return_value=None),
+                patch.object(dl, "write_mp3_tags", side_effect=fail_after_writing),
+                contextlib.redirect_stdout(io.StringIO()),
+            ):
+                warning = dl.tag(song, dl.Track(name="Song", artists="Artist"), None)
+            self.assertEqual(song.read_bytes(), b"original audio")
+            self.assertIn("bad tags", warning)
 
     def setUp(self):
         with dl.LYRICS_CACHE_LOCK:

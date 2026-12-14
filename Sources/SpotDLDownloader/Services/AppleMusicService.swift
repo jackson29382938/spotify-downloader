@@ -8,6 +8,12 @@ struct AppleMusicImportResult {
     let failedCount: Int
     /// Songs that were already in the existing playlist and were not added twice.
     let alreadyPresentCount: Int
+    let verifiedCopyCount: Int
+
+    func verifiedAllCopies(expectedCount: Int) -> Bool {
+        expectedCount > 0 && addedCount == expectedCount
+            && verifiedCopyCount == expectedCount && failedCount == 0 && alreadyPresentCount == 0
+    }
 }
 
 enum AppleMusicImportError: LocalizedError {
@@ -22,7 +28,7 @@ enum AppleMusicImportError: LocalizedError {
         case .noCompatibleFiles:
             "No Apple Music-compatible audio files were completed. Use MP3, M4A, or WAV."
         case .automationPermissionDenied:
-            "Allow Spotify Downloader to control Music in System Settings › Privacy & Security › Automation, then try again."
+            "Allow Apple Music Manager to control Music in System Settings › Privacy & Security › Automation, then try again."
         case .launchFailed(let details):
             "Could not open Apple Music: \(details)"
         case .importFailed(let details):
@@ -41,6 +47,7 @@ final class AppleMusicService {
     func addToPlaylist(
         filePaths: [String],
         playlistName: String,
+        stagingFolder: URL? = nil,
         completion: @escaping (Result<AppleMusicImportResult, AppleMusicImportError>) -> Void
     ) {
         let compatiblePaths = uniqueCompatiblePaths(from: filePaths)
@@ -54,47 +61,41 @@ final class AppleMusicService {
         let process = Process()
         let outputPipe = Pipe()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", Self.importScript, baseName] + compatiblePaths
+        let stagingPrefix = stagingFolder.map { $0.resolvingSymlinksInPath().path + "/" } ?? ""
+        process.arguments = ["-e", Self.importScript, baseName, stagingPrefix] + compatiblePaths
         process.standardOutput = outputPipe
         process.standardError = outputPipe
 
         Self.run(process, readingFrom: outputPipe) { process, data in
-            let output = String(data: data, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-
-            guard process.terminationStatus == 0 else {
-                let normalizedOutput = output.lowercased()
-                if normalizedOutput.contains("-1743") || normalizedOutput.contains("not authorized") {
-                    completion(.failure(.automationPermissionDenied))
-                } else {
-                    completion(.failure(.importFailed(output)))
-                }
-                return
-            }
-
-            // name <tab> created|existing <tab> added <tab> failed <tab> already present
-            let fields = output.components(separatedBy: "\t")
-            guard fields.count >= 5,
-                  let addedCount = Int(fields[fields.count - 3]),
-                  let failedCount = Int(fields[fields.count - 2]),
-                  let alreadyPresentCount = Int(fields[fields.count - 1]) else {
-                completion(.failure(.invalidResponse))
-                return
-            }
-            completion(
-                .success(
-                    AppleMusicImportResult(
-                        playlistName: fields.dropLast(4).joined(separator: "\t"),
-                        reusedExistingPlaylist: fields[fields.count - 4] == "existing",
-                        addedCount: addedCount,
-                        failedCount: failedCount,
-                        alreadyPresentCount: alreadyPresentCount
-                    )
-                )
-            )
+            completion(Self.parseImportResult(String(decoding: data, as: UTF8.self), status: process.terminationStatus))
         } launchFailed: { error in
             completion(.failure(.launchFailed(error.localizedDescription)))
         }
+    }
+
+    static func parseImportResult(_ response: String, status: Int32) -> Result<AppleMusicImportResult, AppleMusicImportError> {
+        let output = response.trimmingCharacters(in: .newlines)
+        if status != 0 {
+            if output.contains("-1743") || output.localizedCaseInsensitiveContains("not authorized") {
+                return .failure(.automationPermissionDenied)
+            }
+            return .failure(.importFailed(output.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+        // Name may contain tabs. The final five fields belong to the protocol.
+        let fields = output.components(separatedBy: "\t")
+        guard fields.count >= 6 else { return .failure(.invalidResponse) }
+        let state = fields[fields.count - 5]
+        let counts = fields.suffix(4).compactMap { Int($0) }
+        guard ["created", "existing"].contains(state),
+              counts.count == 4, counts.allSatisfy({ $0 >= 0 }), counts[3] <= counts[0] else {
+            return .failure(.invalidResponse)
+        }
+        return .success(AppleMusicImportResult(
+            playlistName: fields.dropLast(5).joined(separator: "\t"),
+            reusedExistingPlaylist: state == "existing",
+            addedCount: counts[0], failedCount: counts[1],
+            alreadyPresentCount: counts[2], verifiedCopyCount: counts[3]
+        ))
     }
 
     /// Names of the user's regular playlists, or nil when Music is not open
@@ -173,7 +174,8 @@ final class AppleMusicService {
     private static let importScript = #"""
     on run argv
         set requestedName to item 1 of argv
-        set filePaths to items 2 thru (count argv) of argv
+        set stagingPrefix to item 2 of argv
+        set filePaths to items 3 thru (count argv) of argv
 
         tell application "Music"
             -- Reuse a regular playlist with exactly this name (case-sensitive).
@@ -209,14 +211,24 @@ final class AppleMusicService {
             set addedCount to 0
             set failedCount to 0
             set presentCount to 0
+            set verifiedCopyCount to 0
             repeat with filePath in filePaths
                 set posixPath to contents of filePath
                 if existingPaths contains posixPath then
                     set presentCount to presentCount + 1
                 else
                     try
-                        add (POSIX file posixPath as alias) to targetPlaylist
+                        set importedTrack to add (POSIX file posixPath as alias) to targetPlaylist
                         set addedCount to addedCount + 1
+                        if stagingPrefix is not "" then
+                            try
+                                if class of importedTrack is list then set importedTrack to item 1 of importedTrack
+                                set importedLocation to POSIX path of ((location of importedTrack) as alias)
+                                if importedLocation does not start with stagingPrefix and importedLocation is not posixPath then
+                                    set verifiedCopyCount to verifiedCopyCount + 1
+                                end if
+                            end try
+                        end if
                     on error
                         set failedCount to failedCount + 1
                     end try
@@ -234,7 +246,7 @@ final class AppleMusicService {
                 set playlistState to "created"
             end if
             activate
-            return (name of targetPlaylist) & tab & playlistState & tab & addedCount & tab & failedCount & tab & presentCount
+            return (name of targetPlaylist) & tab & playlistState & tab & addedCount & tab & failedCount & tab & presentCount & tab & verifiedCopyCount
         end tell
     end run
     """#

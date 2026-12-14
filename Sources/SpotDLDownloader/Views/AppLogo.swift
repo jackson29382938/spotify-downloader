@@ -56,7 +56,7 @@ struct AppLogoView: View {
         }
         .frame(width: size, height: size)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Spotify Downloader")
+        .accessibilityLabel("Apple Music Manager")
     }
 
     private var vectorLogo: some View {
@@ -94,15 +94,9 @@ struct AppLogoLockup: View {
         HStack(spacing: 9) {
             AppLogoView(size: logoSize)
                 .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Spotify Downloader")
-                    .font(.system(size: 13, weight: .semibold))
-                    .lineLimit(1)
-                Text("Your music, collected.")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+            Text("Apple Music Manager")
+                .font(.system(size: 13, weight: .semibold))
+                .fixedSize(horizontal: false, vertical: true)
         }
         .accessibilityElement(children: .combine)
     }

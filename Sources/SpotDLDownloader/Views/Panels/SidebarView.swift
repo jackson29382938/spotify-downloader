@@ -38,7 +38,7 @@ struct SidebarView: View {
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("SAVE TO")
+                    Text("DOWNLOAD FOLDER")
                         .font(.system(size: 10, weight: .semibold))
                         .tracking(1)
                         .foregroundStyle(.secondary)

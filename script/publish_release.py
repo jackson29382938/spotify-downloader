@@ -37,6 +37,10 @@ def verify_build(repo, tag, run_id):
     run = api(f"repos/{repo}/actions/runs/{run_id}")
     if run["repository"]["full_name"].casefold() != repo.casefold():
         raise ValueError("Build belongs to a different repository")
+    head_repository = run.get("head_repository") or {}
+    if (head_repository.get("full_name", "").casefold() != repo.casefold()
+            or run.get("head_branch") != "main" or run.get("event") not in {"push", "workflow_dispatch"}):
+        raise ValueError("Release builds must come from this repository's main branch")
     if run["path"] != ".github/workflows/desktop.yml" or run["status"] != "completed" or run["conclusion"] != "success":
         raise ValueError("Desktop build must have completed successfully")
     obj = api(f"repos/{repo}/git/ref/tags/{tag}")["object"]
@@ -63,9 +67,9 @@ def verify_build(repo, tag, run_id):
 def verify_archives(folder, version):
     files = sorted(Path(folder).rglob("*.zip"))
     expected = {
-        f"SpotifyDownloader-{version}-Linux-x86_64.zip",
-        f"SpotifyDownloader-{version}-Windows-AMD64.zip",
-        f"Spotify-Downloader-{version}-macOS-arm64.zip",
+        f"AppleMusicManager-{version}-Linux-x86_64.zip",
+        f"AppleMusicManager-{version}-Windows-AMD64.zip",
+        f"Apple-Music-Manager-{version}-macOS-arm64.zip",
     }
     if len(files) != 3 or {file.name for file in files} != expected:
         raise ValueError("Expected exactly the versioned Linux, Windows and Apple Silicon ZIPs")
@@ -74,25 +78,29 @@ def verify_archives(folder, version):
             if zipped.testzip() is not None:
                 raise ValueError(f"Archive checksum failed: {file.name}")
             names = set(zipped.namelist())
+            if len(names) != len(zipped.infolist()):
+                raise ValueError(f"Duplicate paths in {file.name}")
             if any(name.startswith(("/", "\\")) or ".." in name.replace("\\", "/").split("/") for name in names):
                 raise ValueError(f"Unsafe archive path: {file.name}")
             if "-macOS-" in file.name:
-                info = plistlib.loads(zipped.read("Spotify Downloader.app/Contents/Info.plist"))
+                info = plistlib.loads(zipped.read("Apple Music Manager.app/Contents/Info.plist"))
                 if info["CFBundleShortVersionString"] != version:
                     raise ValueError("Mac bundle version mismatch")
-                required = {"Spotify Downloader.app/Contents/MacOS/SpotDLDownloader",
-                            "Spotify Downloader.app/Contents/Resources/downloader/spotify_dl"}
+                required = {"Apple Music Manager.app/Contents/MacOS/SpotDLDownloader",
+                            "Apple Music Manager.app/Contents/Resources/downloader/spotify_dl"}
             else:
-                info = json.loads(zipped.read("SpotifyDownloader/build-info.json"))
+                info = json.loads(zipped.read("AppleMusicManager/build-info.json"))
                 if info["version"] != version:
                     raise ValueError("Desktop bundle version mismatch")
                 extension = ".exe" if "-Windows-" in file.name else ""
-                required = {f"SpotifyDownloader/SpotifyDownloader{extension}",
-                            f"SpotifyDownloader/helper/spotify-helper{extension}"}
-                if not extension and any(not (zipped.getinfo(name).external_attr >> 16) & 0o111 for name in required):
-                    raise ValueError("Linux executables lost their execute permissions")
+                required = {f"AppleMusicManager/AppleMusicManager{extension}",
+                            f"AppleMusicManager/helper/spotify-helper{extension}"}
             if not required.issubset(names):
                 raise ValueError(f"Missing launcher/helper in {file.name}")
+            if "-Windows-" not in file.name and any(
+                not (zipped.getinfo(name).external_attr >> 16) & 0o111 for name in required
+            ):
+                raise ValueError(f"Executables lost their execute permissions in {file.name}")
     return files
 
 
@@ -133,7 +141,7 @@ def publish(repo, tag, run_id, folder):
             # a newly created draft. The tag was already verified above.
             request = Path(work) / "create-release.json"
             request.write_text(json.dumps({"tag_name": tag, "target_commitish": commit,
-                                          "name": f"Spotify Downloader {version}",
+                                          "name": f"Apple Music Manager {version}",
                                           "body": body, "draft": True}), encoding="utf-8")
             release = json.loads(gh("api", f"repos/{repo}/releases", "--method", "POST",
                                     "--input", str(request)))
@@ -145,7 +153,7 @@ def publish(repo, tag, run_id, folder):
             gh("release", "upload", tag, str(file), "--repo", repo, "--clobber")
         verify_uploaded(api(f"repos/{repo}/releases/{release['id']}"), expected)
         gh("release", "edit", tag, "--repo", repo, "--draft=false", "--latest",
-           "--title", f"Spotify Downloader {version}", "--notes-file", str(notes))
+           "--title", f"Apple Music Manager {version}", "--notes-file", str(notes))
         result = api(f"repos/{repo}/releases/{release['id']}")
         if result["draft"]:
             raise ValueError("Publication was not confirmed")

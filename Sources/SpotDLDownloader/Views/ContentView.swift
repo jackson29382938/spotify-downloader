@@ -34,10 +34,26 @@ struct ContentView: View {
         .tint(Theme.accent)
         // Every label, status, and error in the window can be selected and copied.
         .textSelection(.enabled)
+        .onChange(of: statusAnnouncement) { _, message in
+            if let message {
+                AccessibilityNotification.Announcement(message).post()
+            }
+        }
         .task {
             viewModel.checkDownloader()
             viewModel.refreshHealth(outputFolder: downloadFolderPath)
             viewModel.loadHistory()
+        }
+    }
+
+    private var statusAnnouncement: String? {
+        if let error = viewModel.errorMessage { return error }
+        if let message = viewModel.appleMusicMessage { return message }
+        switch viewModel.status {
+        case .running, .repairing, .succeeded, .failed, .paused, .stopped, .cancelled:
+            return viewModel.status.title
+        case .idle, .checking, .ready, .missingDependency:
+            return nil
         }
     }
 
@@ -46,7 +62,7 @@ struct ContentView: View {
         switch section {
         case .download:
             Page {
-                PageHeading(title: "Your music, ready to go.", subtitle: "Save tracks, albums, and playlists to your library.")
+                PageHeading(title: "Add music", subtitle: "Save audio to Apple Music, a folder, or both.")
                 DownloadComposerView(viewModel: viewModel)
                 QuickOptionsView()
                 if viewModel.progressSource == .download {

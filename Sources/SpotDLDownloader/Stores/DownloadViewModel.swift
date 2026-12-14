@@ -40,6 +40,7 @@ final class DownloadViewModel: ObservableObject {
     @Published var appleMusicMessage: String?
     @Published var appleMusicMessageIsError = false
     @Published var isAddingToAppleMusic = false
+    @Published private(set) var retainedImportFolder: URL?
     @Published var progressSource = ProgressSource.download
 
     private let service = DownloadService()
@@ -48,6 +49,7 @@ final class DownloadViewModel: ObservableObject {
     private var downloadStopAction = DownloadStopAction.none
     private var activeDownloadURLs = Set<String>()
     private var activeOutputFolder = ""
+    private var pausedImportFolder: URL?
     private var previewedQueries: [String] = []
     private var outputLineBuffer = ""
     private var pendingOutputLines: [String] = []
@@ -80,7 +82,7 @@ final class DownloadViewModel: ObservableObject {
     }
 
     var canRepairLibrary: Bool {
-        !status.isRunning
+        !status.isRunning && !isAddingToAppleMusic
     }
 
     var selectedQueueItem: DownloadQueueItem? {
@@ -184,7 +186,7 @@ final class DownloadViewModel: ObservableObject {
     }
 
     func startDownload(
-        outputFolder: String,
+        outputFolder requestedOutputFolder: String,
         mediaKind: MediaKind,
         threads: Int,
         format: AudioFormat,
@@ -194,12 +196,14 @@ final class DownloadViewModel: ObservableObject {
         allowClosestMatch: Bool,
         matchFlexibility: Double,
         searchLyrics: Bool,
+        normalizeVolume: Bool,
         lyricsStyle: LyricsStyle,
         cookiesBrowser: CookiesBrowser,
         artworkMaxSize: ArtworkMaxSize,
         artworkJpeg: Bool,
         debugLogging: Bool,
         addToAppleMusic: Bool,
+        keepLocalCopy: Bool,
         appleMusicPlaylistName: String,
         retries: Int,
         queriesOverride: [String]? = nil
@@ -220,10 +224,21 @@ final class DownloadViewModel: ObservableObject {
             previewedQueries = parsedQueries
         }
 
+        let importsToMusic = addToAppleMusic && mediaKind == .audio
+        guard !importsToMusic || format.canImportIntoAppleMusic else {
+            errorMessage = "Choose MP3, M4A, or WAV to add audio to Apple Music."
+            return
+        }
+        let stagingFolder: URL? = importsToMusic && !keepLocalCopy
+            ? (isPaused ? pausedImportFolder : nil) ?? URL(fileURLWithPath: Defaults.appSupportPath)
+                .appendingPathComponent("Pending Apple Music Imports", isDirectory: true)
+                .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            : nil
+        let outputFolder = stagingFolder?.path ?? requestedOutputFolder
         do {
             try FileManager.default.createDirectoryIfNeeded(atPath: outputFolder)
         } catch {
-            errorMessage = "Could not use the download folder \(outputFolder): \(error.localizedDescription) Choose another folder in the sidebar."
+            errorMessage = "Could not use the download folder \(outputFolder). \(error.localizedDescription)"
             return
         }
 
@@ -239,6 +254,7 @@ final class DownloadViewModel: ObservableObject {
             allowClosestMatch: allowClosestMatch,
             matchFlexibility: matchFlexibility,
             searchLyrics: searchLyrics,
+            normalizeVolume: normalizeVolume,
             lyricsStyle: lyricsStyle,
             cookiesBrowser: cookiesBrowser,
             artworkMaxSize: artworkMaxSize,
@@ -255,6 +271,8 @@ final class DownloadViewModel: ObservableObject {
         errorMessage = nil
         appleMusicMessage = nil
         appleMusicMessageIsError = false
+        retainedImportFolder = nil
+        pausedImportFolder = nil
         activityLines.removeAll()
         progressSource = .download
         progressItems = []
@@ -278,6 +296,8 @@ final class DownloadViewModel: ObservableObject {
                         self.flushOutputBuffer()
                         switch self.downloadStopAction {
                         case .pauseKeepCompleted:
+                            self.pausedImportFolder = stagingFolder
+                            self.retainedImportFolder = stagingFolder
                             self.status = .paused
                             self.updateQueueItems(
                                 for: self.activeDownloadURLs,
@@ -286,6 +306,7 @@ final class DownloadViewModel: ObservableObject {
                             )
                             self.finishRunningProgressItems(as: .paused, message: "Paused")
                         case .stopKeepCompleted:
+                            self.retainedImportFolder = stagingFolder
                             self.status = .stopped
                             self.finishRunningQueueItems(as: .stopped, message: "Stopped — completed files kept")
                             self.finishRunningProgressItems(as: .stopped, message: "Stopped; completed files kept")
@@ -298,6 +319,7 @@ final class DownloadViewModel: ObservableObject {
                             self.updateQueueItems(for: self.activeDownloadURLs, state: .failed, message: deletionMessage)
                             self.finishRunningProgressItems(as: .cancelled, message: "Cancelled")
                             if deletion.failed > 0 {
+                                self.retainedImportFolder = stagingFolder
                                 self.errorMessage = "Some completed files could not be deleted. Check the activity log for details."
                             }
                         case .none:
@@ -315,8 +337,12 @@ final class DownloadViewModel: ObservableObject {
                             }
                         }
                         self.loadHistory()
-                        if self.downloadStopAction == .none, addToAppleMusic, mediaKind == .audio {
-                            self.addCompletedFilesToAppleMusic(playlistBaseName: appleMusicPlaylistName)
+                        if self.downloadStopAction == .none, importsToMusic {
+                            self.addCompletedFilesToAppleMusic(
+                                playlistBaseName: appleMusicPlaylistName,
+                                stagingFolder: stagingFolder,
+                                downloadSucceeded: code == 0
+                            )
                         }
                         self.activeDownloadURLs.removeAll()
                         self.activeOutputFolder = ""
@@ -325,6 +351,7 @@ final class DownloadViewModel: ObservableObject {
                 }
             )
         } catch {
+            retainedImportFolder = stagingFolder
             status = .failed(code: 1)
             errorMessage = error.localizedDescription
             updateQueueItems(for: activeDownloadURLs, state: .failed, message: error.localizedDescription)
@@ -344,12 +371,14 @@ final class DownloadViewModel: ObservableObject {
         allowClosestMatch: Bool,
         matchFlexibility: Double,
         searchLyrics: Bool,
+        normalizeVolume: Bool,
         lyricsStyle: LyricsStyle,
         cookiesBrowser: CookiesBrowser,
         artworkMaxSize: ArtworkMaxSize,
         artworkJpeg: Bool,
         debugLogging: Bool,
         addToAppleMusic: Bool,
+        keepLocalCopy: Bool,
         appleMusicPlaylistName: String,
         retries: Int
     ) {
@@ -366,19 +395,23 @@ final class DownloadViewModel: ObservableObject {
             allowClosestMatch: allowClosestMatch,
             matchFlexibility: matchFlexibility,
             searchLyrics: searchLyrics,
+            normalizeVolume: normalizeVolume,
             lyricsStyle: lyricsStyle,
             cookiesBrowser: cookiesBrowser,
             artworkMaxSize: artworkMaxSize,
             artworkJpeg: artworkJpeg,
             debugLogging: debugLogging,
             addToAppleMusic: addToAppleMusic,
+            keepLocalCopy: keepLocalCopy,
             appleMusicPlaylistName: appleMusicPlaylistName,
             retries: retries,
             queriesOverride: failedURLs
         )
     }
 
-    private func addCompletedFilesToAppleMusic(playlistBaseName: String) {
+    private func addCompletedFilesToAppleMusic(
+        playlistBaseName: String, stagingFolder: URL?, downloadSucceeded: Bool
+    ) {
         let paths = progressItems.compactMap { item -> String? in
             guard item.state == .succeeded || item.state == .skipped else { return nil }
             return item.path
@@ -387,7 +420,9 @@ final class DownloadViewModel: ObservableObject {
         appleMusicMessageIsError = false
         isAddingToAppleMusic = true
 
-        appleMusicService.addToPlaylist(filePaths: paths, playlistName: playlistBaseName) { [weak self] result in
+        appleMusicService.addToPlaylist(
+            filePaths: paths, playlistName: playlistBaseName, stagingFolder: stagingFolder
+        ) { [weak self] result in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.isAddingToAppleMusic = false
@@ -406,12 +441,68 @@ final class DownloadViewModel: ObservableObject {
                         : ""
                     self.appleMusicMessage = "Added \(importResult.addedCount) \(tracks) to \(target)\(presentText)\(failureText)."
                     self.appleMusicMessageIsError = importResult.failedCount > 0
+                    if let stagingFolder {
+                        self.retainedImportFolder = stagingFolder
+                        let importedPaths = Set(paths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
+                        if downloadSucceeded, importResult.verifiedAllCopies(expectedCount: importedPaths.count) {
+                            do {
+                                if try Self.removeStagingFolder(stagingFolder, importedPaths: importedPaths) {
+                                    self.retainedImportFolder = nil
+                                    for index in self.progressItems.indices {
+                                        self.progressItems[index].path = nil
+                                    }
+                                } else {
+                                    self.appleMusicMessage? += " Other files in the staging folder were kept."
+                                }
+                            } catch {
+                                self.appleMusicMessage? += " Could not remove the temporary files."
+                                self.appleMusicMessageIsError = true
+                            }
+                        } else if importResult.verifiedCopyCount < importResult.addedCount {
+                            self.appleMusicMessage? += " Source files were kept because Music’s copies could not be verified. Check Music › Settings › Files."
+                            self.appleMusicMessageIsError = true
+                        }
+                    }
                 case .failure(let error):
+                    self.retainedImportFolder = stagingFolder
                     self.appleMusicMessage = error.localizedDescription
                     self.appleMusicMessageIsError = true
                 }
             }
         }
+    }
+
+    static func removeStagingFolder(_ folder: URL, importedPaths: Set<String>) throws -> Bool {
+        let resourceKeys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+        let root = try folder.resourceValues(forKeys: resourceKeys)
+        guard root.isDirectory == true, root.isSymbolicLink != true, !importedPaths.isEmpty else { return false }
+        let permittedPaths = importedPaths.union(importedPaths.map {
+            URL(fileURLWithPath: $0).deletingPathExtension().appendingPathExtension("lrc").path
+        })
+        let manager = FileManager.default
+        var enumerationError: Error?
+        let files = manager.enumerator(
+            at: folder, includingPropertiesForKeys: Array(resourceKeys), errorHandler: { _, error in
+                enumerationError = error
+                return false
+            }
+        )
+        guard let files else { return false }
+        var remainingPaths = importedPaths
+        for case let file as URL in files {
+            let properties = try file.resourceValues(forKeys: resourceKeys)
+            guard properties.isSymbolicLink != true else { return false }
+            if properties.isDirectory == true { continue }
+            guard properties.isRegularFile == true else { return false }
+            if file.lastPathComponent == ".spotify-downloader-manifest.jsonl" { continue }
+            let path = file.standardizedFileURL.path
+            guard permittedPaths.contains(path) else { return false }
+            remainingPaths.remove(path)
+        }
+        if let enumerationError { throw enumerationError }
+        guard remainingPaths.isEmpty else { return false }
+        try manager.removeItem(at: folder)
+        return true
     }
 
     func repairLibrary(
@@ -747,32 +838,25 @@ final class DownloadViewModel: ObservableObject {
         openFolder(path: folder)
     }
 
-    func copyDiagnostics() {
-        var lines = [
-            "Status: \(status.title)",
-            "Last command: \(lastCommand)",
-            "Log folder: \(Defaults.logsPath)"
-        ]
+    var diagnosticsSummary: String {
+        // Share structured results only. Local diagnostics can contain library
+        // paths, provider URLs, and error text from external tools.
+        var lines = ["Apple Music Manager diagnostics", "Status: \(status.diagnosticLabel)"]
         if let healthReport {
-            lines.append("Python: \(healthReport.python)")
-            lines.append("Platform: \(healthReport.platform)")
-            lines.append(contentsOf: healthReport.checks.map { "\($0.ok ? "OK" : "FAIL") \($0.name): \($0.detail)" })
+            lines.append(contentsOf: healthReport.checks.map { "\($0.ok ? "OK" : "FAIL") \($0.name)" })
         }
         if queueItems.isEmpty == false {
-            lines.append("Queue:")
-            lines.append(contentsOf: queueItems.map { "\($0.state.label): \($0.title) - \($0.url) \($0.message)" })
+            lines.append("Queued entries: \(queueItems.count)")
         }
         if progressItems.isEmpty == false {
             lines.append("Progress: \(progressSummary.statusText)")
-            lines.append(contentsOf: progressItems.map { "\($0.state.label): \($0.displayTitle) - \($0.detailText)" })
         }
-        if logText.isEmpty == false {
-            lines.append("Activity:")
-            lines.append(logText)
-        }
+        return lines.joined(separator: "\n")
+    }
 
+    func copyDiagnostics() {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(lines.joined(separator: "\n"), forType: .string)
+        NSPasteboard.general.setString(diagnosticsSummary, forType: .string)
     }
 
     private func processOutput(_ text: String) {

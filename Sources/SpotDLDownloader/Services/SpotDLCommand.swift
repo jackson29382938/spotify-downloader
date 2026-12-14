@@ -12,6 +12,7 @@ struct DownloadCommand {
     var allowClosestMatch: Bool
     var matchFlexibility: Double
     var searchLyrics: Bool
+    var normalizeVolume = false
     var lyricsStyle: LyricsStyle
     var cookiesBrowser: CookiesBrowser
     var artworkMaxSize: ArtworkMaxSize
@@ -50,6 +51,10 @@ struct DownloadCommand {
 
         if !searchLyrics {
             values.append("--no-lyrics")
+        }
+
+        if mediaKind == .audio && normalizeVolume {
+            values.append("--normalize-volume")
         }
 
         if searchLyrics, lyricsStyle != .plain {

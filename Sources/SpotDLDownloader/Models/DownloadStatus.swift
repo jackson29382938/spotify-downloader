@@ -67,6 +67,11 @@ enum DownloadStatus: Equatable {
         }
     }
 
+    var diagnosticLabel: String {
+        if case .ready = self { return "Ready" }
+        return title
+    }
+
     var isRunning: Bool {
         if case .running = self {
             return true

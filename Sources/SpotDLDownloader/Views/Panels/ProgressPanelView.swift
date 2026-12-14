@@ -27,6 +27,8 @@ struct ProgressPanelView: View {
                     }
 
                     ProgressView(value: viewModel.progressSummary.progress)
+                        .accessibilityLabel("Track progress")
+                        .accessibilityValue(viewModel.progressSummary.statusText)
                         .progressViewStyle(.linear)
                         .tint(progressTint(for: summaryState))
                         .animation(reduceMotion ? nil : .easeOut(duration: 0.25), value: viewModel.progressSummary.progress)

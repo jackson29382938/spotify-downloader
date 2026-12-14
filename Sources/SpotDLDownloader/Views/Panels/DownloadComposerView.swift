@@ -12,12 +12,14 @@ struct DownloadComposerView: View {
     @AppStorage("trackNumberPrefix") private var trackNumberPrefix = true
     @AppStorage("matchFlexibility") private var matchFlexibility = MatchFlexibility.defaultValue
     @AppStorage("searchLyrics") private var searchLyrics = true
+    @AppStorage("normalizeVolume") private var normalizeVolume = false
     @AppStorage("lyricsStyle") private var lyricsStyle = LyricsStyle.plain.rawValue
     @AppStorage("cookiesBrowser") private var cookiesBrowser = CookiesBrowser.none.rawValue
     @AppStorage("artworkMaxSize") private var artworkMaxSize = ArtworkMaxSize.unlimited.rawValue
     @AppStorage("artworkJpeg") private var artworkJpeg = false
     @AppStorage("debugLogging") private var debugLogging = false
     @AppStorage("addToAppleMusic") private var addToAppleMusic = false
+    @AppStorage("keepLocalCopy") private var keepLocalCopy = true
     @AppStorage("appleMusicPlaylistName") private var appleMusicPlaylistName = Defaults.appleMusicPlaylistName
     @AppStorage("downloadRetries") private var downloadRetries = 2
     @State private var confirmDeleteCompleted = false
@@ -42,6 +44,14 @@ struct DownloadComposerView: View {
 
     private var selectedFormat: AudioFormat {
         AudioFormat(rawValue: audioFormat) ?? .mp3
+    }
+
+    private var importsToMusic: Bool {
+        selectedMediaKind == .audio && addToAppleMusic
+    }
+
+    private var canUseDestination: Bool {
+        !importsToMusic || selectedFormat.canImportIntoAppleMusic
     }
 
     private var selectedBitrate: Bitrate {
@@ -93,6 +103,7 @@ struct DownloadComposerView: View {
                             .padding(.horizontal, 5)
                             .padding(.top, 1)
                             .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                     }
                 }
                     .padding(12)
@@ -103,6 +114,11 @@ struct DownloadComposerView: View {
                             .stroke(inputFocused ? Theme.accent.opacity(0.8) : Theme.border, lineWidth: inputFocused ? 1.5 : 1)
                     }
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: inputFocused)
+
+                if selectedMediaKind == .audio {
+                    AppleMusicPlaylistField()
+                        .disabled(viewModel.isDownloadRunning || viewModel.isAddingToAppleMusic)
+                }
 
                 actionButtons
 
@@ -119,6 +135,13 @@ struct DownloadComposerView: View {
                     )
                     .font(.callout)
                     .foregroundStyle(viewModel.appleMusicMessageIsError ? .orange : .secondary)
+                }
+                if let retainedFolder = viewModel.retainedImportFolder {
+                    Button {
+                        viewModel.openExistingFolder(path: retainedFolder.path)
+                    } label: {
+                        Label("Show staged files", systemImage: "folder")
+                    }
                 }
             }
         }
@@ -196,19 +219,21 @@ struct DownloadComposerView: View {
                     allowClosestMatch: matchFlexibility >= 1,
                     matchFlexibility: matchFlexibility,
                     searchLyrics: searchLyrics,
+                    normalizeVolume: normalizeVolume,
                     lyricsStyle: selectedLyricsStyle,
                     cookiesBrowser: selectedCookiesBrowser,
                     artworkMaxSize: selectedArtworkMaxSize,
                     artworkJpeg: artworkJpeg,
                     debugLogging: debugLogging,
                     addToAppleMusic: addToAppleMusic,
+                    keepLocalCopy: keepLocalCopy,
                     appleMusicPlaylistName: appleMusicPlaylistName,
                     retries: downloadRetries
                 )
             } label: {
                 Label("Retry Failed", systemImage: "arrow.clockwise")
             }
-            .disabled(!viewModel.canRetryFailed)
+            .disabled(!viewModel.canRetryFailed || !canUseDestination)
     }
 
     private var downloadButton: some View {
@@ -224,23 +249,25 @@ struct DownloadComposerView: View {
                     allowClosestMatch: matchFlexibility >= 1,
                     matchFlexibility: matchFlexibility,
                     searchLyrics: searchLyrics,
+                    normalizeVolume: normalizeVolume,
                     lyricsStyle: selectedLyricsStyle,
                     cookiesBrowser: selectedCookiesBrowser,
                     artworkMaxSize: selectedArtworkMaxSize,
                     artworkJpeg: artworkJpeg,
                     debugLogging: debugLogging,
                     addToAppleMusic: addToAppleMusic,
+                    keepLocalCopy: keepLocalCopy,
                     appleMusicPlaylistName: appleMusicPlaylistName,
                     retries: downloadRetries
                 )
             } label: {
                 Label(
-                    viewModel.isPaused ? "Resume" : "Download",
+                    viewModel.isPaused ? "Resume" : (importsToMusic && !keepLocalCopy ? "Add to Apple Music" : "Download"),
                     systemImage: viewModel.isPaused ? "play.circle.fill" : "arrow.down.circle.fill"
                 )
             }
             .buttonStyle(.borderedProminent)
             .keyboardShortcut(.return, modifiers: .command)
-            .disabled(!viewModel.canDownload)
+            .disabled(!viewModel.canDownload || !canUseDestination)
     }
 }

@@ -6,6 +6,7 @@ struct AppleMusicPlaylistField: View {
     var nameFieldWidth: CGFloat = 180
 
     @AppStorage("addToAppleMusic") private var addToAppleMusic = false
+    @AppStorage("keepLocalCopy") private var keepLocalCopy = true
     @AppStorage("appleMusicPlaylistName") private var playlistName = Defaults.appleMusicPlaylistName
     @AppStorage("audioFormat") private var audioFormat = AudioFormat.mp3.rawValue
     @ObservedObject private var checker = AppleMusicPlaylistChecker.shared
@@ -16,31 +17,37 @@ struct AppleMusicPlaylistField: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 8) {
-                Toggle("Apple Music", isOn: $addToAppleMusic)
-                    .toggleStyle(.checkbox)
-                    .fixedSize()
-                    .help("After each download, add the songs to this Apple Music playlist.")
-                TextField("Playlist name", text: $playlistName)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: nameFieldWidth)
-                    .disabled(!addToAppleMusic)
-            }
+        VStack(alignment: .leading, spacing: 8) {
+            Toggle("Add to Apple Music", isOn: $addToAppleMusic)
+                .toggleStyle(.checkbox)
 
             if addToAppleMusic {
+                FlowLayout(horizontalSpacing: 14, verticalSpacing: 8) {
+                    HStack {
+                        Text("Playlist").accessibilityHidden(true)
+                        TextField("Playlist", text: $playlistName, prompt: Text(Defaults.appleMusicPlaylistName))
+                            .labelsHidden()
+                            .textFieldStyle(.roundedBorder)
+                            .accessibilityLabel("Playlist")
+                            .frame(width: nameFieldWidth)
+                    }
+                    Toggle("Keep a copy in the download folder", isOn: $keepLocalCopy)
+                        .toggleStyle(.checkbox)
+                }
+                if !keepLocalCopy {
+                    Text("Temporary files are removed once Music’s copies are verified. In Music › Settings › Files, enable “Copy files to Media folder when adding to library”.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if checker.exists(trimmedName) {
                     Label(
-                        "“\(trimmedName)” already exists. Songs will be added to it, skipping any already there.",
-                        systemImage: "exclamationmark.circle.fill"
+                        "Songs will be added to the existing “\(trimmedName)” playlist.",
+                        systemImage: "music.note.list"
                     )
                     .font(.caption)
-                    .foregroundStyle(.orange)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: nameFieldWidth + 120, alignment: .leading)
                     .transition(.opacity)
                 }
                 if !(AudioFormat(rawValue: audioFormat) ?? .mp3).canImportIntoAppleMusic {

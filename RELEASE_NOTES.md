@@ -1,4 +1,4 @@
-# Spotify Downloader 1.2.1
+# Apple Music Manager 1.2.1
 
 - When a selected browser's cookies cannot be loaded, downloads report the
   issue once and continue without cookies for that run. Some videos still

@@ -42,13 +42,17 @@ final class DownloadService {
 
     func health(
         outputFolder: String,
+        probeNetwork: Bool = true,
         completion: @escaping (Result<HelperHealthReport, DownloadServiceError>) -> Void
     ) {
-        let arguments = ProjectPaths.downloaderInvocationPrefix + [
+        var arguments = ProjectPaths.downloaderInvocationPrefix + [
             "health",
             "--json",
             "--output-dir", URL(fileURLWithPath: outputFolder).standardizedFileURL.path
         ]
+        if !probeNetwork {
+            arguments.append("--no-network")
+        }
 
         runOneShot(arguments: arguments) { result in
             completion(Self.decodeResult(result, as: HelperHealthReport.self))

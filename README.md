@@ -1,4 +1,4 @@
-# Spotify + YouTube Downloader
+# Apple Music Manager
 
 Native macOS app plus a Python downloader that avoids `spotdl`. It reads public
 Spotify embed metadata for tracks/playlists, searches YouTube with `yt-dlp`,
@@ -31,7 +31,12 @@ usage notice.
   diagnostics copy, helper health checks, and download history.
 - Optional automatic import of completed MP3, M4A, and WAV downloads into an
   Apple Music playlist. If a playlist with exactly that name exists, songs are
-  added to it (skipping ones already there) instead of creating a duplicate.
+  added to it. Uncheck **Keep a copy in the download folder** for Apple Music-only
+  delivery. The app removes its staged files once it verifies that Music copied
+  every track. Enable **Copy files to Media folder when adding to library** in
+  Music → Settings → Files to use this mode.
+- Optional **Standardize volume** targets −16 LUFS of integrated loudness for
+  new audio downloads. The CLI equivalent is `--normalize-volume`.
 - In-progress **Pause & Keep Completed**, **Stop & Keep Completed**, and
   **Stop & Delete Completed** controls. Pause allows playlist downloads to resume
   without re-downloading completed tracks; Stop ends the run.
@@ -104,7 +109,7 @@ is available.
 The portable app bundle is created at:
 
 ```text
-dist/Spotify Downloader.app
+dist/Apple Music Manager.app
 ```
 
 To build a zip that preserves the app bundle:
@@ -116,7 +121,7 @@ To build a zip that preserves the app bundle:
 That creates:
 
 ```text
-dist/Spotify-Downloader-1.2.0-macOS-<architecture>.zip
+dist/Apple-Music-Manager-<version>-macOS-<architecture>.zip
 ```
 
 ## Setup
@@ -266,3 +271,5 @@ Download history is appended to:
 ```
 
 Desktop 1.2.0 adds restart-safe queues and selected-match details to the Linux/Windows app, plus OS-specific dependency guidance. See [DESKTOP.md](DESKTOP.md).
+
+For contributor checks, see the [project QA skill](.agents/skills/apple-music-manager-qa/SKILL.md) and [skill audit](SKILL_AUDIT.md). **Copy Diagnostics** shares check results and counts. The Diagnostics view keeps detailed activity available locally.

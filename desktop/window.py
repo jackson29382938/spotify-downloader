@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import QSettings, QStandardPaths, Qt, QUrl
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
@@ -29,7 +29,7 @@ def table(headers):
 class MainWindow(QMainWindow):
     def __init__(self, runner=None, settings=None):
         super().__init__()
-        self.setWindowTitle("Spotify + YouTube Downloader")
+        self.setWindowTitle("Apple Music Manager")
         self.resize(1050, 800)
         self.settings = settings or QSettings("SpotifyDownloader", "Desktop")
         self.runner = runner or HelperProcess(self)
@@ -81,6 +81,9 @@ class MainWindow(QMainWindow):
         note.setWordWrap(True)
         layout.addWidget(note)
         self.urls = QPlainTextEdit()
+        self.urls.setAccessibleName("Links to download")
+        self.urls.setAccessibleDescription(note.text())
+        self.urls.setTabChangesFocus(True)
         self.urls.setPlaceholderText("https://open.spotify.com/track/…\nhttps://www.youtube.com/watch?v=…")
         self.urls.setMaximumHeight(120)
         layout.addWidget(self.urls)
@@ -118,10 +121,13 @@ class MainWindow(QMainWindow):
         self.cookies.setToolTip("Uses your local browser session for downloads. Preview does not use browser cookies.")
         self.lyrics = QCheckBox("Find and embed lyrics")
         self.lyrics.setChecked(True)
+        self.normalize_volume = QCheckBox("Standardize volume")
+        self.normalize_volume.setToolTip("Adjust new audio to a shared perceived loudness.")
         for label, widget in [("Media", self.media), ("Format", self.fmt), ("Audio quality", self.bitrate), ("Existing files", self.overwrite)]:
             left.addRow(label, widget)
         for label, widget in [("Workers", self.threads), ("Extra attempts", self.retries), ("Browser cookies", self.cookies), ("Lyrics", self.lyrics)]:
             right.addRow(label, widget)
+        left.addRow(self.normalize_volume)
         options.addLayout(left)
         options.addLayout(right)
         layout.addLayout(options)
@@ -138,14 +144,16 @@ class MainWindow(QMainWindow):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.progress = QProgressBar()
+        self.progress.setAccessibleName("Track progress")
         self.progress.setRange(0, 100)
         layout.addWidget(self.progress)
         self.queue = table(["Title", "Artist", "Album", "Status"])
+        self.queue.setAccessibleName("Track queue")
         layout.addWidget(self.queue, 1)
         disclaimer = QLabel("Download only media you own or have permission to store. Pause keeps completed files; an unfinished file may restart on resume.")
         disclaimer.setWordWrap(True)
         layout.addWidget(disclaimer)
-        self.controls += [self.urls, self.output, self.media, self.fmt, self.bitrate, self.threads, self.retries, self.overwrite, self.cookies, self.lyrics]
+        self.controls += [self.urls, self.output, self.media, self.fmt, self.bitrate, self.threads, self.retries, self.overwrite, self.cookies, self.lyrics, self.normalize_volume]
 
     def _library_tab(self):
         layout = self._page("Library tools")
@@ -182,7 +190,7 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         self._button("Local checks", lambda: self._health(False), row)
         self._button("Check network too", lambda: self._health(True), row)
-        self._button("Copy activity", self._copy_activity, row, action=False)
+        self._button("Copy diagnostics summary", self._copy_diagnostics, row, action=False)
         layout.addLayout(row)
         advice = QLabel("Missing FFmpeg or a JavaScript runtime? Run Local checks for installation instructions for your operating system. Restart the app after installing them.")
         advice.setWordWrap(True)
@@ -201,6 +209,7 @@ class MainWindow(QMainWindow):
     def _restore(self):
         default = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.DownloadLocation) or str(Path.home() / "Downloads")
         self.output.setText(self.settings.value("output", str(Path(default) / "Music")))
+        self.normalize_volume.setChecked(self.settings.value("normalize_volume", False, type=bool))
         for name, widget in [("format", self.fmt), ("bitrate", self.bitrate)]:
             value = self.settings.value(name, widget.currentText())
             if widget.findText(value) >= 0:
@@ -222,10 +231,10 @@ class MainWindow(QMainWindow):
                 self.resume_job = (replace(options, overwrite="skip", cookies=""), urls)
                 self.urls.setPlainText("\n".join(urls))
                 self.output.setText(options.output)
-                self.status.setText("An unfinished queue was recovered. Resume skips completed files. Browser cookies must be selected again for a new download.")
+                self._set_status("An unfinished queue was recovered. Resume skips completed files. Browser cookies must be selected again for a new download.")
             except (ValueError, TypeError, KeyError, AttributeError):
                 self.settings.remove("pending_job")
-                self.status.setText("The saved queue could not be read. Paste your links to start again.")
+                self._set_status("The saved queue could not be read. Paste your links to start again.")
 
     def _persist_job(self, job):
         if job:
@@ -241,11 +250,14 @@ class MainWindow(QMainWindow):
         self.settings.setValue("output", self.output.text())
         self.settings.setValue("format", self.fmt.currentText())
         self.settings.setValue("bitrate", self.bitrate.currentText())
+        self.settings.setValue("normalize_volume", self.normalize_volume.isChecked())
         self.settings.sync()
 
     def _options(self):
         return DownloadOptions(self.output.text(), self.media.currentData(), self.fmt.currentText(), self.bitrate.currentText(),
-                               self.threads.value(), self.retries.value(), self.overwrite.currentData(), self.lyrics.isChecked(), self.cookies.currentData())
+                               self.threads.value(), self.retries.value(), self.overwrite.currentData(),
+                               self.lyrics.isChecked(), self.cookies.currentData(),
+                               normalize_volume=self.normalize_volume.isChecked())
 
     def _choose_output(self):
         folder = QFileDialog.getExistingDirectory(self, "Output folder", self.output.text())
@@ -262,11 +274,11 @@ class MainWindow(QMainWindow):
         if path.is_dir():
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.absolute())))
         else:
-            self.status.setText("The output folder does not exist yet.")
+            self._set_status("The output folder does not exist yet.")
 
     def _media_changed(self):
         audio = self.media.currentData() == "audio" and not self.runner.busy
-        for widget in (self.fmt, self.bitrate, self.lyrics):
+        for widget in (self.fmt, self.bitrate, self.lyrics, self.normalize_volume):
             widget.setEnabled(audio)
 
     def _busy(self, busy):
@@ -292,7 +304,7 @@ class MainWindow(QMainWindow):
         self.rows.clear()
         self.track_states.clear()
         self.progress.setRange(0, 0)
-        self.status.setText(f"Running {operation}…")
+        self._set_status(f"Running {operation}…")
         self.runner.start(args, timeout)
         self._busy(True)
 
@@ -302,7 +314,7 @@ class MainWindow(QMainWindow):
             urls = parse_urls(self.urls.toPlainText(), options.media)
             args = options.arguments(urls, preview)
         except ValueError as exc:
-            self.status.setText(str(exc))
+            self._set_status(str(exc))
             return
         if not preview and options.overwrite == "force":
             if QMessageBox.question(self, "Replace files?", "Existing matching files will be replaced. Continue?") != QMessageBox.StandardButton.Yes:
@@ -362,7 +374,7 @@ class MainWindow(QMainWindow):
     def _library(self, command, apply):
         path = Path(self.library_folder.text()).expanduser()
         if not self.library_folder.text().strip() or not path.is_dir():
-            self.status.setText("Choose an existing music folder.")
+            self._set_status("Choose an existing music folder.")
             return
         if apply:
             message = "This updates tags in local audio files. Back up your library first."
@@ -394,7 +406,7 @@ class MainWindow(QMainWindow):
             self.protocol_failed = bool(errors)
             for error in errors:
                 self._log(f"Preview error: {error.get('message', '')}")
-            self.status.setText(f"Preview: {self.queue.rowCount()} tracks, {len(errors)} errors.")
+            self._set_status(f"Preview: {self.queue.rowCount()} tracks, {len(errors)} errors.")
         elif self.operation == "health" and "checks" in record:
             self.received_payload = True
             self.checks.setRowCount(0)
@@ -437,13 +449,13 @@ class MainWindow(QMainWindow):
 
     def _completed(self, code, reason):
         if reason:
-            self.status.setText(reason)
+            self._set_status(reason)
         elif code or self.protocol_failed:
-            self.status.setText("Finished with errors. See Diagnostics & activity for details.")
+            self._set_status("Finished with errors. See Diagnostics & activity for details.")
         elif not self.received_payload:
-            self.status.setText("The helper returned no results. See Diagnostics & activity.")
+            self._set_status("The helper returned no results. See Diagnostics & activity.")
         elif self.operation != "preview":
-            self.status.setText("Checks passed." if self.operation == "health" else "Completed.")
+            self._set_status("Checks passed." if self.operation == "health" else "Completed.")
         if self.progress.maximum() == 0:
             self.progress.setRange(0, 100)
             self.progress.setValue(100 if code == 0 and not reason and not self.protocol_failed and self.received_payload else 0)
@@ -464,12 +476,23 @@ class MainWindow(QMainWindow):
         self._busy(False)
         self._refresh_history()
 
+    def _set_status(self, text):
+        if self.status.text() != text:
+            self.status.setText(text)
+            if QAccessible.isActive():
+                QAccessible.updateAccessibility(QAccessibleAnnouncementEvent(self.status, text))
+
     def _log(self, text):
         self.activity.appendPlainText(text)
 
-    def _copy_activity(self):
+    def _copy_diagnostics(self):
         from PySide6.QtWidgets import QApplication
-        QApplication.clipboard().setText(self.activity.toPlainText())
+        lines = ["Apple Music Manager diagnostics", f"Queued entries: {self.queue.rowCount()}"]
+        for index in range(self.checks.rowCount()):
+            name = self.checks.item(index, 0).text()
+            status = self.checks.item(index, 1).text()
+            lines.append(f"{status}: {name}")
+        QApplication.clipboard().setText("\n".join(lines))
 
     def _refresh_history(self):
         # Reuse backend platform paths without importing heavy downloader modules into Qt.

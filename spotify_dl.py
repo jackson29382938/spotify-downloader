@@ -40,6 +40,7 @@ import threading
 import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -248,6 +249,7 @@ class RunOptions:
     media: str = "audio"
     ffmpeg_location: str | None = None
     retries: int = 2
+    normalize_volume: bool = False
 
     @classmethod
     def from_args(cls, args: argparse.Namespace) -> "RunOptions":
@@ -267,6 +269,7 @@ class RunOptions:
             json_events=getattr(args, "json_events", False),
             media=getattr(args, "media", "audio"),
             retries=max(0, min(5, getattr(args, "retries", 2))),
+            normalize_volume=getattr(args, "normalize_volume", False),
         )
 
 
@@ -304,6 +307,8 @@ class LibraryMetadata:
 
 
 def app_support_dir() -> Path:
+    if state_dir := os.environ.get("SPOTIFY_DOWNLOADER_STATE_DIR"):
+        return Path(state_dir)
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "Spotify Downloader"
     if os.name == "nt":
@@ -317,6 +322,8 @@ def history_path() -> Path:
 
 
 def log_dir() -> Path:
+    if state_dir := os.environ.get("SPOTIFY_DOWNLOADER_STATE_DIR"):
+        return Path(state_dir) / "logs"
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Logs" / "Spotify Downloader"
     if os.name == "nt":
@@ -910,6 +917,64 @@ def normalized_audio_quality(value: str) -> str:
     return value
 
 
+def normalize_track_volume(path: Path, options: RunOptions) -> str | None:
+    """Target the same integrated loudness per track, with a true-peak limit."""
+    ffmpeg = Path(options.ffmpeg_location) if options.ffmpeg_location else Path("ffmpeg")
+    if ffmpeg.is_dir():
+        ffmpeg /= "ffmpeg.exe" if os.name == "nt" else "ffmpeg"
+    command = [str(ffmpeg), "-nostdin", "-hide_banner", "-i", str(path), "-map", "0:a:0"]
+    target = "loudnorm=I=-16:TP=-1.5:LRA=11:dual_mono=true"
+
+    def run(arguments: list[str]) -> str:
+        with subprocess.Popen(command + arguments, stderr=subprocess.PIPE, text=True) as process:
+            register_process(process)
+            try:
+                if STOP_EVENT.is_set():
+                    process.terminate()
+                _, output = process.communicate()
+            finally:
+                unregister_process(process)
+            if process.returncode:
+                raise RuntimeError(output.strip()[-900:] or "FFmpeg failed")
+            return output
+
+    try:
+        analysis = run(["-af", target + ":print_format=json", "-f", "null", "-"])
+        measurement = json.loads(analysis[analysis.rindex("{"):analysis.rindex("}") + 1])
+        if measurement["input_i"] == "-inf":
+            return "Volume unchanged: no measurable loudness."
+        measured = ":".join(
+            f"measured_{name}={float(measurement[f'input_{name}'])}"
+            for name in ("i", "lra", "tp", "thresh")
+        )
+        extension = path.suffix.lower()
+        codec = {".mp3": "libmp3lame", ".m4a": "aac", ".opus": "libopus", ".ogg": "libvorbis"}.get(extension)
+        encoding = ["-c:a", codec] if codec else []
+        quality = normalized_audio_quality(options.bitrate)
+        if codec and quality.isdigit() and quality != "0":
+            mono_limit = {"libopus": 256, "libvorbis": 240}.get(codec)
+            if mono_limit and re.search(r"Audio:.*\bmono\b", analysis):
+                quality = str(min(int(quality), mono_limit))
+            encoding += ["-b:a", f"{quality}k"]
+        elif encoder_quality := {"libmp3lame": "0", "aac": "4", "libvorbis": "10"}.get(codec):
+            encoding += ["-q:a", encoder_quality]
+        if extension == ".flac":
+            encoding += ["-frame_size", "4096"]
+        source_rate = re.search(r"Audio:.*?\b(\d+) Hz\b", analysis)
+        sample_rate = source_rate[1] if source_rate and extension != ".opus" else "48000"
+        with tempfile.TemporaryDirectory(prefix=".normalize-", dir=path.parent) as temporary:
+            output = Path(temporary) / path.name
+            run(["-af", f"{target}:{measured}:offset={float(measurement['target_offset'])}",
+                 "-ar", sample_rate, *encoding, str(output)])
+            if STOP_EVENT.is_set():
+                raise InterruptedError("Volume normalization interrupted")
+            output.replace(path)
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        LOG.warning("could not normalize volume for %s: %s", path, exc)
+        return "Volume normalization failed; original audio kept."
+    return None
+
+
 def artwork_size_value(raw: object) -> int | None:
     if raw in (None, "", "unlimited"):
         return None
@@ -1149,22 +1214,48 @@ def write_ogg_tags(path: Path, track: Track, pos: int | None) -> None:
     audio.save()
 
 
+@contextmanager
+def staged_tag_edit(path: Path):
+    """Replace the audio only after all tag writes succeed on a same-volume copy."""
+    sidecar = path.with_suffix(".lrc")
+    audio = path.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix=".tags-", dir=audio.parent) as directory:
+        staged = Path(directory) / audio.name
+        shutil.copy2(audio, staged)
+        had_sidecar = sidecar.exists()
+        if had_sidecar:
+            shutil.copy2(sidecar, staged.with_suffix(".lrc"))
+        yield staged
+        if STOP_EVENT.is_set():
+            raise InterruptedError("Metadata update interrupted")
+        staged.replace(audio)
+        staged_sidecar = staged.with_suffix(".lrc")
+        if not had_sidecar and staged_sidecar.exists() and not sidecar.exists():
+            staged_sidecar.replace(sidecar)
+
+
 def embed_lyrics(path: Path, lyrics: Lyrics | None, style: str = "plain") -> bool:
+    if not HAS_MUTAGEN or not lyrics or not lyrics.text():
+        return False
+    if path.suffix.lower() not in {".mp3", ".m4a", ".flac", ".opus", ".ogg"}:
+        return False
+    with staged_tag_edit(path) as staged:
+        _write_embedded_lyrics(staged, lyrics, style)
+    return True
+
+
+def _write_embedded_lyrics(path: Path, lyrics: Lyrics, style: str) -> None:
     """Write lyrics into the audio file itself, touching only lyric tags.
 
     Every supported format gets a standard lyrics tag (USLT, \xa9lyr, or
     LYRICS). MP3 also gets a SYLT frame with word timing when available, or
     line timing otherwise. The "synced" style also saves an LRC sidecar.
     """
-    if not HAS_MUTAGEN or not lyrics:
-        return False
     text = lyrics.text()
     if not text:
-        return False
+        return
 
     suffix = path.suffix.lower()
-    if suffix not in {".mp3", ".m4a", ".flac", ".opus", ".ogg"}:
-        return False
     if style == "synced" and (timed := lyrics.enhanced or lyrics.synced):
         if not path.with_suffix(".lrc").exists() and not write_lrc_sidecar(path, timed):
             raise OSError(f"Could not save timed lyrics for {path.name}")
@@ -1193,7 +1284,25 @@ def embed_lyrics(path: Path, lyrics: Lyrics | None, style: str = "plain") -> boo
         audio = OggOpus(str(path)) if suffix == ".opus" else OggVorbis(str(path))
         audio["lyrics"] = [text]
         audio.save()
-    return True
+
+
+def write_audio_metadata(path: Path, track: Track, pos: int | None,
+                         cover: tuple[bytes, str] | None, lyrics: Lyrics | None,
+                         lyrics_style: str) -> None:
+    suffix = path.suffix.lower()
+    if suffix not in {".mp3", ".m4a", ".flac", ".opus", ".ogg"}:
+        return
+    with staged_tag_edit(path) as staged:
+        if suffix == ".mp3":
+            write_mp3_tags(staged, track, pos, cover)
+        elif suffix == ".m4a":
+            write_m4a_tags(staged, track, pos, cover)
+        elif suffix == ".flac":
+            write_flac_tags(staged, track, pos, cover)
+        else:
+            write_ogg_tags(staged, track, pos)
+        if lyrics:
+            _write_embedded_lyrics(staged, lyrics, lyrics_style)
 
 
 def tag(
@@ -1213,15 +1322,7 @@ def tag(
         cover = cover_bytes(path, track) if suffix in {".mp3", ".m4a", ".flac"} else None
         if cover is not None:
             cover = process_artwork(cover[0], cover[1], artwork_max_size, artwork_jpeg)
-        if suffix == ".mp3":
-            write_mp3_tags(path, track, pos, cover)
-        elif suffix == ".m4a":
-            write_m4a_tags(path, track, pos, cover)
-        elif suffix == ".flac":
-            write_flac_tags(path, track, pos, cover)
-        elif suffix in {".opus", ".ogg"}:
-            write_ogg_tags(path, track, pos)
-        embed_lyrics(path, lyrics, lyrics_style)
+        write_audio_metadata(path, track, pos, cover, lyrics, lyrics_style)
     except Exception as exc:
         LOG.warning("tagging failed for %s: %s", path, exc)
         print(f"  Warning: tagging failed for {path.name}: {exc}", flush=True)
@@ -1636,18 +1737,22 @@ def release_output_stem(output_dir: Path, stem: str, fmt: str) -> None:
 
 
 def normalize_match_text(value: str) -> str:
-    value = unicodedata.normalize("NFKD", value)
-    value = "".join(char for char in value if not unicodedata.combining(char))
-    value = value.casefold()
+    value = unicodedata.normalize("NFKD", value).casefold()
+    # Ignore accents on Latin letters while preserving meaningful marks in
+    # words such as voiced Japanese kana and Indic vowel signs.
+    value = re.sub(r"(?<=[a-z])[\u0300-\u036f]+", "", value)
+    value = unicodedata.normalize("NFC", value)
     value = COMMON_TITLE_SUFFIX_RE.sub("", value)
     value = re.sub(r"\b(feat|featuring|ft)\.?\b", " ", value)
-    value = re.sub(r"[^a-z0-9]+", " ", value)
-    return re.sub(r"\s+", " ", value).strip()
+    if value.isascii():
+        return " ".join(re.sub(r"[^a-z0-9]+", " ", value).split())
+    words = (char if char.isalnum() or unicodedata.category(char).startswith("M") else " " for char in value)
+    return " ".join("".join(words).split())
 
 
 def artist_tokens(artists: str) -> list[str]:
     parts = re.split(r",|&|\band\b|\bfeat\.?\b|\bfeaturing\b|\bft\.?\b", artists, flags=re.IGNORECASE)
-    return [normalize_match_text(part) for part in parts if normalize_match_text(part)]
+    return list(filter(None, map(normalize_match_text, parts)))
 
 
 def extract_modifiers(text: str) -> set[str]:
@@ -2073,8 +2178,8 @@ def choose_youtube_candidate(
 
     artist_available = any(artist_ok(candidate) for candidate in candidates)
 
-    strict_pool = [candidate for candidate in candidates if title_ok(candidate) and artist_ok(candidate)]
-    strict_pool = [candidate for candidate in strict_pool if same_version(candidate)] or strict_pool
+    labeled_pool = [candidate for candidate in candidates if title_ok(candidate) and artist_ok(candidate)]
+    strict_pool = [candidate for candidate in labeled_pool if same_version(candidate)]
     if strict_pool:
         chosen, diff = closest_by_duration(strict_pool)
         if chosen is not None:
@@ -2111,10 +2216,14 @@ def choose_youtube_candidate(
     if allow_closest and expected_duration:
         chosen, diff = closest_by_duration(candidates)
         if chosen is not None:
+            if not same_version(chosen):
+                return chosen, f"different version; closest duration match ({diff:.0f}s off)"
             return chosen, f"artist unmatched; closest duration match ({diff:.0f}s off)"
     if allow_closest:
         return candidates[0], "artist unmatched; closest result selected"
 
+    if labeled_pool and not strict_pool:
+        return None, "title and artist matched a different version"
     return None, "no confident title and artist match"
 
 
@@ -2271,7 +2380,7 @@ def download_youtube_media(url: str, options: RunOptions) -> DownloadResult:
                 "postprocessors": [
                     {
                         "key": "FFmpegExtractAudio",
-                        "preferredcodec": options.fmt,
+                        "preferredcodec": "vorbis" if options.fmt == "ogg" else options.fmt,
                         "preferredquality": normalized_audio_quality(options.bitrate),
                     }
                 ],
@@ -2306,12 +2415,20 @@ def download_youtube_media(url: str, options: RunOptions) -> DownloadResult:
                 detail = downloaded_file_detail(info, ydl, preferred_ext)
                 if attempt > 0:
                     detail = f"{detail} via {method}"
+                warning = None
+                if options.media == "audio" and options.normalize_volume and (
+                    path not in preexisting_paths or options.overwrite == "force"
+                ):
+                    warning = normalize_track_volume(path, options)
+                    if warning:
+                        detail += f"; {warning}"
                 return DownloadResult(
                     True,
                     youtube_label(info),
                     detail,
                     str(path),
                     created_this_run=path not in preexisting_paths,
+                    warning=warning,
                 )
         except Exception as exc:
             error_detail = str(exc).strip()[:700]
@@ -2495,7 +2612,7 @@ def download_track(
             "postprocessors": [
                 {
                     "key": "FFmpegExtractAudio",
-                    "preferredcodec": options.fmt,
+                    "preferredcodec": "vorbis" if options.fmt == "ogg" else options.fmt,
                     "preferredquality": normalized_audio_quality(options.bitrate),
                 }
             ],
@@ -2522,8 +2639,9 @@ def download_track(
                 error_detail = f"{method} produced no output file"
                 continue
 
+            warning = normalize_track_volume(final, options) if options.normalize_volume else None
             lyrics = apply_track_lyrics(final, working_track, options)
-            warning = tag(final, working_track, pos, lyrics, options.artwork_max_size, options.artwork_jpeg, options.lyrics_style)
+            warning = join_warnings(warning, tag(final, working_track, pos, lyrics, options.artwork_max_size, options.artwork_jpeg, options.lyrics_style))
             if existing and options.overwrite == "force":
                 # The audio swap is the operation that matters; once it succeeds the
                 # track is replaced. The .lrc sidecar follows on a best-effort basis.
@@ -3192,16 +3310,7 @@ def apply_library_metadata(
         existing_cover = _has_embedded_cover(path)
         if overwrite_artwork or not existing_cover:
             cover = cover_bytes(path, track)
-    suffix = path.suffix.lower()
-    if suffix == ".mp3":
-        write_mp3_tags(path, track, metadata.track_number, cover)
-    elif suffix == ".m4a":
-        write_m4a_tags(path, track, metadata.track_number, cover)
-    elif suffix == ".flac":
-        write_flac_tags(path, track, metadata.track_number, cover)
-    elif suffix in {".opus", ".ogg"}:
-        write_ogg_tags(path, track, metadata.track_number)
-    embed_lyrics(path, lyrics, lyrics_style)
+    write_audio_metadata(path, track, metadata.track_number, cover, lyrics, lyrics_style)
 
 
 def _has_embedded_cover(path: Path) -> bool:
@@ -3622,6 +3731,7 @@ def create_parser() -> argparse.ArgumentParser:
     download.add_argument("--media", choices=("audio", "video"), default="audio", help="Download audio, or full videos for YouTube URLs.")
     download.add_argument("-f", "--format", default="mp3", dest="fmt", choices=("mp3", "m4a", "flac", "opus", "ogg", "wav"), help="Audio output format.")
     download.add_argument("-b", "--bitrate", default="192k", help="Audio quality, e.g. 192k, 320k, 0.")
+    download.add_argument("--normalize-volume", action="store_true", help="Target the same perceived loudness for new audio downloads.")
     download.add_argument("--threads", type=int, choices=range(1, 17), default=4, help="Parallel downloads per playlist (1-16).")
     download.add_argument("--retries", type=int, choices=range(0, 6), default=2, help="Additional attempts per failed track (0-5), using different search and download methods.")
     download.add_argument("--overwrite", choices=("skip", "metadata", "force"), default="skip", help="How to handle existing files.")
@@ -3858,10 +3968,11 @@ def run_download(args: argparse.Namespace) -> int:
                     "output_folder": str(Path(args.output_dir).expanduser()),
                     "ok_count": 1 if result.ok else 0,
                     "failed_count": 0 if result.ok else 1,
+                    "warning_count": int(bool(result.warning)),
                     "failed": [] if result.ok else [result.detail],
                 }
             )
-            finish_source(url, 1 if result.ok else 0, 0 if result.ok else 1)
+            finish_source(url, 1 if result.ok else 0, 0 if result.ok else 1, int(bool(result.warning)))
             continue
 
         expected = "Spotify or YouTube URL" if args.media == "audio" else "YouTube URL"
