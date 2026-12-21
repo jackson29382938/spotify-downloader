@@ -599,7 +599,7 @@ class TieredSearchTests(unittest.TestCase):
 
         return FakeYoutubeDL
 
-    def _download(self, track, retries, search_results, failures):
+    def _download(self, track, retries, search_results, failures, browser=None):
         used_options = []
         with (
             tempfile.TemporaryDirectory() as tmp,
@@ -614,11 +614,21 @@ class TieredSearchTests(unittest.TestCase):
                 Path(tmp),
                 None,
                 1,
-                dl.RunOptions(retries=retries, lyrics=False),
+                dl.RunOptions(retries=retries, lyrics=False, cookies_browser=browser),
                 None,
                 {},
             )
         return result, search, used_options
+
+    def test_reload_retries_same_track_without_browser_cookies(self):
+        track = dl.Track(name="Song", artists="Artist", duration_ms=120_000)
+        candidate = {"id": "abc", "title": "Artist - Song", "uploader": "Artist", "duration": 120}
+        result, search, attempts = self._download(
+            track, 2, [[candidate]], ["The page needs to be reloaded."] * 2, "chrome"
+        )
+        self.assertTrue(result.ok)
+        self.assertEqual(search.call_count, 1)
+        self.assertEqual([a.get("cookiesfrombrowser") for a in attempts], [("chrome",), None, None])
 
     def test_track_search_tries_every_route_before_downloading(self):
         track = dl.Track(name="Song", artists="Artist", duration_ms=120_000)

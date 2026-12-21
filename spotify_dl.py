@@ -1927,6 +1927,10 @@ YOUTUBE_BLOCKED_MESSAGE = (
 )
 
 
+def is_reload_error(detail: str) -> bool:
+    return "the page needs to be reloaded" in detail.casefold()
+
+
 def is_bot_check_error(detail: str) -> bool:
     lowered = detail.casefold()
     return "confirm you" in lowered and "not a bot" in lowered
@@ -1940,6 +1944,8 @@ def is_video_specific_error(detail: str) -> bool:
 def friendly_error(detail: str) -> str:
     """Turn raw yt-dlp errors into something a person can act on."""
     lowered = detail.casefold()
+    if is_reload_error(detail):
+        return "YouTube requested a page reload. Refresh your YouTube browser session or try again later."
     if is_bot_check_error(detail):
         return (
             "YouTube asked to confirm you're not a bot. Choose your browser under "
@@ -2392,13 +2398,19 @@ def download_youtube_media(url: str, options: RunOptions) -> DownloadResult:
         ydl_opts["ffmpeg_location"] = ffmpeg_location
 
     error_detail = "yt-dlp did not produce an output file"
+    download_browser = options.cookies_browser
     total_attempts = max(1, options.retries + 1)
     for attempt in range(total_attempts):
         if STOP_EVENT.is_set():
             return DownloadResult(False, url, "cancelled")
         method = YOUTUBE_RETRY_METHODS[attempt]
+        if download_browser and is_reload_error(error_detail):
+            download_browser = None
+            method += " without browser cookies"
         if attempt > 0:
             print(f"Retry {attempt}/{options.retries}: {method}", flush=True)
+        if not download_browser:
+            ydl_opts.pop("cookiesfrombrowser", None)
         attempt_options = youtube_attempt_options(ydl_opts, attempt, options.media == "audio")
         started_at = YOUTUBE_GATE.wait_turn()
         if started_at is None:
@@ -2546,6 +2558,7 @@ def download_track(
         track = resolved
         label = f"{track.artists} - {track.name}"
     working_track = enriched_track(track, fallback_cover_url)
+    download_browser = options.cookies_browser
     total_attempts = max(1, options.retries + 1)
     reserved_stem: str | None = None
     error_detail = "no YouTube results"
@@ -2559,6 +2572,9 @@ def download_track(
             return DownloadResult(False, label, "cancelled")
 
         method = YOUTUBE_RETRY_METHODS[attempt]
+        if download_browser and is_reload_error(error_detail):
+            download_browser = None
+            method += " without browser cookies"
         progress = min(0.85, 0.08 + (attempt / total_attempts) * 0.7)
         if attempt > 0:
             print(f"  Retry {attempt}/{options.retries} for {label}: {method}", flush=True)
@@ -2619,8 +2635,8 @@ def download_track(
         }
         if ffmpeg_location:
             base_options["ffmpeg_location"] = ffmpeg_location
-        if options.cookies_browser:
-            base_options["cookiesfrombrowser"] = (options.cookies_browser,)
+        if download_browser:
+            base_options["cookiesfrombrowser"] = (download_browser,)
 
         attempt_options = youtube_attempt_options(base_options, attempt, audio=True)
         if YOUTUBE_GATE.gave_up:
